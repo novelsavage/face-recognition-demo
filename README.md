@@ -31,7 +31,66 @@ python face_demo.py
 - **C**：登録した人を全員消す
 - **Q** または **Esc**：終了する
 
-## 登録した人を保存する
+## ブラウザで動かす
+
+`index.html` はブラウザ版で、Python の OpenCV を入れなくても動きます。
+Python 版と同じ2つのモデルを [onnxruntime-web](https://onnxruntime.ai/docs/tutorials/web/) で読み込み、推論はすべてブラウザの中で行います。
+画面の文字は日本語で、Python 版の表示に加えて、モデルが顔をどう数値にして比べているかを映像の下に出します。
+モデル、onnxruntime-web、フォント（UDEV Gothic）はすべてこのフォルダに入っているので、インターネットにつながっていなくても動きます。
+カメラの映像も登録した顔も、外部には送りません。
+
+`index.html` をダブルクリックで開くと、ブラウザがモデルのファイルを読ませてくれません。
+このフォルダで次のコマンドを実行すると、サーバーが起動し、ブラウザで http://localhost:8000/ が開きます（`python serve.py` でも同じです）。
+
+```bash
+uv run serve.py
+```
+
+カメラの使用を許可すると始まります。
+Python 以外のパッケージは要りません。
+`serve.py` は、ブラウザが複数スレッドで推論できるようにするヘッダーを付けて配信します。
+付けずに `python -m http.server` で配信すると1スレッドになり、手元のノートPCでは約半分の速さ（約7コマ/秒）でした。
+今の版は、手元で約10〜12コマ/秒です（偽のカメラ映像を流して計測）。
+Python 版（約30コマ/秒）よりは遅くなります。
+
+キー操作は R（登録）、C（全消去）、E（説明）、Q（停止）です。
+R を押すと、ブラウザのダイアログで名前を聞かれます。
+Python 版のオプションには、画面下のボタンと URL が対応します。
+
+- `--image`：「写真を開く…」ボタン、または `?image=group.jpg`
+- `--enroll`：「写真から登録…」ボタン、または `?enroll=Alice=alice.jpg`
+- `--threshold`：「しきい値」の欄、または `?threshold=0.4`
+- `--device`：カメラの選択欄
+- `--save`：「PNGで保存」ボタン
+- `--people`：「登録者をこのブラウザに保存」にチェックを入れると、ブラウザ（localStorage）に保存する。「登録者を書き出す」と「登録者を読み込む」で JSON ファイルに書き出し、読み込める。チェックを外すと、ブラウザに保存した分は消える
+
+ブラウザ版では、登録したときの顔を 56×56 の小さな画像にして、パネルの名前の横にアイコンとして出します。
+この画像も、名前や特徴ベクトルと一緒に localStorage と JSON ファイルに入ります。
+アイコンのない古い JSON も読み込めます（アイコンの位置は灰色の四角になります）。
+
+登録した人は画面下に一覧で出ます。
+「削除」ボタンでその人だけを消せます。
+ブラウザに保存している場合は、保存した分からも消えます。
+全員を消すときは C キーです。
+
+### モデルの見え方
+
+映像の下の帯は、一番大きい顔について、モデルの処理を左から順に並べます（毎コマ更新）。
+
+1. **検出**：YuNet が見つけた顔と5点
+2. **整列**：5点を白い「+」の位置に合わせるよう、顔を回して拡大した 112×112 の画像
+3. **この顔**：SFace が出した128個の数値を 16×8 のマス目にしたもの（顔の下の帯と同じ値）
+4. **登録済み**：一番近い登録者の、登録したときに保存した128個の数値
+5. **マスごとに掛け算**：長さを1にそろえた 3 と 4 を、マスごとに掛けたもの。緑は一致、赤は不一致
+6. **合計**：5 のマスを全部足した値。右上のパネルのコサイン類似度と同じ値になる
+
+E キーか「説明 (E)」ボタンを押すと、その瞬間の顔を 7×7 のマスに分け、1マスずつ灰色で隠して類似度を測り直します。
+隠すと類似度が大きく下がったマスほど赤く塗り、パネル左列の下に出します。
+比べる相手は一番近い登録者で、誰も登録していなければ隠す前の自分です。
+SFace を49回動かすので2秒ほどかかり、その間は映像が止まります。
+宇宙飛行士の写真で試すと、目と鼻のまわりが最も赤くなりました。
+
+## 登録した人を保存する（Python 版）
 
 何も付けずに起動すると、登録した人は終了と同時に消えます。
 `--people` を付けると、そのファイルから登録者を読み込み、登録や削除のたびに書き出します。
@@ -73,11 +132,16 @@ uv run python face_demo.py --people people.npz --enroll Alice=alice.jpg --enroll
 
 ![しきい値を0.99に上げて同じ写真が Unknown になった画面](screenshots/unknown.png)
 
-## モデルとライセンス
+## モデル、ライブラリ、フォントのライセンス
 
 `models/` の2つのモデルは [OpenCV Zoo](https://github.com/opencv/opencv_zoo) から取得したものです。
 
 - `face_detection_yunet_2023mar.onnx`：YuNet、MIT License（[LICENSE-yunet](models/LICENSE-yunet)）
 - `face_recognition_sface_2021dec.onnx`：SFace、Apache License 2.0（[LICENSE-sface](models/LICENSE-sface)）
+
+ブラウザ版が使うライブラリとフォントは次のとおりです。
+
+- `vendor/onnxruntime-web/`：[onnxruntime-web](https://www.npmjs.com/package/onnxruntime-web) 1.20.1 の WebAssembly 版、MIT License（[LICENSE](vendor/onnxruntime-web/LICENSE)）
+- `fonts/`：[UDEV Gothic](https://github.com/yuru7/udev-gothic) v2.2.0 の Regular と Bold を WOFF2 に変換したもの、SIL Open Font License 1.1（[LICENSE](fonts/LICENSE)）
 
 スクリーンショットの写真は、scikit-image に収録されている NASA の宇宙飛行士 Eileen Collins の写真（パブリックドメイン）です。
