@@ -1,0 +1,974 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Face ID Studio</title>
+<link rel="icon" type="image/png" href="favicon.png">
+<style>
+  /* UDEV Gothic: JetBrains Mono と BIZ UDゴシックを合成した等幅フォント（SIL OFL 1.1, fonts/LICENSE） */
+  @font-face { font-family: "UDEV Gothic"; src: url("fonts/UDEVGothic-Regular.woff2") format("woff2"); font-weight: 400; }
+  @font-face { font-family: "UDEV Gothic"; src: url("fonts/UDEVGothic-Bold.woff2") format("woff2"); font-weight: 700; }
+  body { margin: 0; background: #0c1318; color: #a0ffb2; font: 14px/1.4 "UDEV Gothic", monospace; }
+  main { padding: 16px; }
+  canvas { display: block; max-width: 100%; height: auto; background: #000; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-top: 10px; color: #969696; }
+  button, select, input { font: inherit; background: #0c1318; color: #a0ffb2; border: 1px solid #3c3c3c; padding: 4px 8px; }
+  button:hover, select:hover { border-color: #a0ffb2; }
+  input[type=number] { width: 5.5em; }
+  label { display: inline-flex; gap: 6px; align-items: center; }
+  #people { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; color: #969696; }
+  .person { display: inline-flex; gap: 8px; align-items: center; border: 1px solid #3c3c3c; padding: 3px; }
+  .person img, .person span.blank { display: block; width: 28px; height: 28px; background: #3c3c3c; }
+  .person button { padding: 2px 8px; }
+  .person button:hover { border-color: #ff5a5a; color: #ff5a5a; }
+  #log { margin-top: 8px; color: #969696; white-space: pre-wrap; min-height: 6em; }
+</style>
+</head>
+<body>
+<main>
+  <canvas id="view" width="1432" height="856"></canvas>
+  <div class="bar">
+    <button id="start">カメラ開始</button>
+    <select id="device" title="camera"></select>
+    <button id="photo">写真を開く…</button>
+    <button id="enroll">写真から登録…</button>
+    <button id="explain">説明 (E)</button>
+    <label>しきい値 <input id="threshold" type="number" step="0.01" min="-1" max="1" value="0.363"></label>
+    <label><input id="remember" type="checkbox"> 登録者をこのブラウザに保存</label>
+    <button id="export">登録者を書き出す</button>
+    <button id="import">登録者を読み込む</button>
+    <button id="save">PNGで保存</button>
+    <input id="photoFile" type="file" accept="image/*" hidden>
+    <input id="enrollFile" type="file" accept="image/*" hidden>
+    <input id="importFile" type="file" accept=".json,application/json" hidden>
+  </div>
+  <div id="people"></div>
+  <div id="log"></div>
+</main>
+
+<!-- onnxruntime-web 1.20.1 の WebAssembly 版。インターネットに接続しなくても動くよう、手元に置いてある。 -->
+<script src="vendor/onnxruntime-web/ort.wasm.min.js"></script>
+<script>
+"use strict";
+// Face ID Studio (browser version). Keys: R = register the biggest face, C = clear everyone, Q / Esc = stop.
+// face_demo.py と同じ2つのモデル（YuNet と SFace）を、onnxruntime-web でブラウザの中で動かす。
+
+const DETECTOR = "models/face_detection_yunet_2023mar.onnx";
+const RECOGNIZER = "models/face_recognition_sface_2021dec.onnx";
+// 相対パスのままだと読み込みに失敗するので、このページを基準にした完全な URL にする。
+const ORT_WASM = new URL("vendor/onnxruntime-web/", location.href).href;
+
+// SFace の論文・OpenCV公式サンプルが使うコサイン類似度のしきい値。
+const THRESHOLD = 0.363;
+const SCORE_THRESHOLD = 0.8, NMS_THRESHOLD = 0.3, TOP_K = 5000;
+// この YuNet の ONNX は入力が 640x640 に固定されている。
+const DET_SIZE = 640;
+// カメラ映像は 640x480 で受け取り、1.3 倍に広げて見せる。
+const CAMERA_SCALE = 1.3;
+const COL_W = 300, PANEL_W = 2 * COL_W;   // 右のパネルは2列（モデル入力と類似度）
+// 映像の下に、モデルの処理の段階を並べる帯を置く。帯を並べるのに必要な最小の幅。
+const BAND_H = 232, MIN_W = 1380;
+// E キーで調べるときの格子。112x112 の顔を 7x7 に分け、1マス（16px）ずつ隠す。
+const GRID = 7, CELL = 112 / GRID;
+const BG = "rgb(12,19,24)", INK = "rgb(160,255,178)", UNKNOWN = "rgb(255,90,90)";
+const GREY = "rgb(150,150,150)", DOT = "rgb(255,220,0)", TRACK = "rgb(60,60,60)";
+const FONT = '"UDEV Gothic", monospace';
+const STORE_KEY = "face-id-studio.people";
+const ICON = 36;                 // パネルに出す顔アイコンの大きさ（表示）
+const ICON_SRC = 56;             // 保存する顔アイコンの大きさ（実寸）
+
+// OpenCV の FaceRecognizerSF が使う、112x112 の顔での5点の目標位置
+// （右目、左目、鼻、口の右端、口の左端）。
+const TEMPLATE = [[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366], [41.5493, 92.3655], [70.7299, 92.2041]];
+
+const $ = id => document.getElementById(id);
+const canvas = (w, h) => Object.assign(document.createElement("canvas"), { width: w, height: h });
+const view = $("view"), vctx = view.getContext("2d");
+const out = canvas(832 + PANEL_W, 624 + BAND_H), ctx = out.getContext("2d");            // 1コマをここに描いてから view に写す
+const work = canvas(832, 624), wctx = work.getContext("2d", { willReadFrequently: true });
+const det = canvas(DET_SIZE, DET_SIZE), dctx = det.getContext("2d", { willReadFrequently: true });
+const crop = canvas(112, 112), cctx = crop.getContext("2d", { willReadFrequently: true });
+const aligned = canvas(112, 112), actx = aligned.getContext("2d");
+const snap = canvas(112, 112), sctx = snap.getContext("2d");     // lastFeature と組になる顔
+const video = Object.assign(document.createElement("video"), { muted: true, playsInline: true });
+
+let detector = null, recognizer = null;
+let people = new Map();          // name -> Float32Array(128)
+let icons = new Map();           // name -> { url, img }  登録したときの顔の小さな画像
+let stream = null, running = false, busy = false;
+let photo = null;                // 写真モードで表示中の画像
+let lastFeature = null;          // 直前のコマで一番大きかった顔の特徴ベクトル
+let lastScores = [];             // lastFeature と登録者それぞれとの類似度（似ている順）
+let explained = null;            // E キーの結果 { face, drops, against }
+
+function log(message) {
+  const lines = ($("log").textContent + message + "\n").split("\n");
+  $("log").textContent = lines.slice(-8).join("\n");
+  console.log(message);
+}
+
+function threshold() {
+  const value = parseFloat($("threshold").value);
+  return Number.isFinite(value) ? value : THRESHOLD;
+}
+
+// ---------- 1段目: YuNet で「どこに顔があるか」を探す ----------
+
+const clamp01 = v => Math.min(1, Math.max(0, v));
+
+async function detect(src, w, h) {
+  // 640x640 の左上に置き、残りを黒で埋める（OpenCV も右と下を0で埋める）。
+  // 640 より大きい写真は縮小して探し、座標を元の大きさに戻す。
+  const scale = Math.min(1, DET_SIZE / Math.max(w, h));
+  dctx.fillStyle = "#000";
+  dctx.fillRect(0, 0, DET_SIZE, DET_SIZE);
+  dctx.drawImage(src, 0, 0, w, h, 0, 0, w * scale, h * scale);
+
+  // OpenCV と同じく BGR の順で、0〜255 の値をそのまま渡す。
+  const px = dctx.getImageData(0, 0, DET_SIZE, DET_SIZE).data;
+  const area = DET_SIZE * DET_SIZE, input = new Float32Array(3 * area);
+  for (let i = 0; i < area; i++) {
+    input[i] = px[i * 4 + 2];
+    input[area + i] = px[i * 4 + 1];
+    input[2 * area + i] = px[i * 4];
+  }
+  const result = await detector.run({ input: new ort.Tensor("float32", input, [1, 3, DET_SIZE, DET_SIZE]) });
+
+  // 8, 16, 32 画素ごとの格子それぞれについて、顔らしさと枠と5点を読み取る。
+  const faces = [];
+  for (const stride of [8, 16, 32]) {
+    const cols = DET_SIZE / stride, rows = DET_SIZE / stride;
+    const cls = result["cls_" + stride].data, obj = result["obj_" + stride].data;
+    const bbox = result["bbox_" + stride].data, kps = result["kps_" + stride].data;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const i = r * cols + c;
+        const score = Math.sqrt(clamp01(cls[i]) * clamp01(obj[i]));
+        if (score < SCORE_THRESHOLD) continue;
+        const cx = (c + bbox[i * 4]) * stride, cy = (r + bbox[i * 4 + 1]) * stride;
+        const bw = Math.exp(bbox[i * 4 + 2]) * stride, bh = Math.exp(bbox[i * 4 + 3]) * stride;
+        const face = new Float32Array(15);
+        face.set([cx - bw / 2, cy - bh / 2, bw, bh]);
+        for (let n = 0; n < 5; n++) {
+          face[4 + 2 * n] = (kps[i * 10 + 2 * n] + c) * stride;
+          face[5 + 2 * n] = (kps[i * 10 + 2 * n + 1] + r) * stride;
+        }
+        for (let k = 0; k < 14; k++) face[k] /= scale;
+        face[14] = score;
+        faces.push(face);
+      }
+    }
+  }
+  return nms(faces);
+}
+
+function iou(a, b) {
+  const x1 = Math.max(a[0], b[0]), y1 = Math.max(a[1], b[1]);
+  const x2 = Math.min(a[0] + a[2], b[0] + b[2]), y2 = Math.min(a[1] + a[3], b[1] + b[3]);
+  const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+  return inter / (a[2] * a[3] + b[2] * b[3] - inter);
+}
+
+function nms(faces) {
+  // 同じ顔に重なった枠は、点数の一番高いものだけ残す。
+  faces.sort((a, b) => b[14] - a[14]);
+  const keep = [];
+  for (const face of faces) {
+    if (keep.length >= TOP_K) break;
+    if (keep.every(k => iou(k, face) <= NMS_THRESHOLD)) keep.push(face);
+  }
+  return keep;
+}
+
+// ---------- 2段目: SFace で顔を 128 個の数値に変える ----------
+
+async function embed(src, face) {
+  // 目と口の位置を基準に顔を回転・拡大して 112x112 にそろえ（alignment）、
+  // そのうえで特徴ベクトルを取り出す。5点を目標位置に最もよく重ねる相似変換を最小二乗で求める。
+  const pts = [0, 1, 2, 3, 4].map(n => [face[4 + 2 * n], face[5 + 2 * n]]);
+  const mean = p => [p.reduce((s, q) => s + q[0], 0) / 5, p.reduce((s, q) => s + q[1], 0) / 5];
+  const [sx, sy] = mean(pts), [tx0, ty0] = mean(TEMPLATE);
+  let dot = 0, cross = 0, norm = 0;
+  for (let n = 0; n < 5; n++) {
+    const x = pts[n][0] - sx, y = pts[n][1] - sy;
+    const u = TEMPLATE[n][0] - tx0, v = TEMPLATE[n][1] - ty0;
+    dot += x * u + y * v;
+    cross += x * v - y * u;
+    norm += x * x + y * y;
+  }
+  const a = dot / norm, b = cross / norm;
+  const tx = tx0 - (a * sx - b * sy), ty = ty0 - (b * sx + a * sy);
+
+  cctx.setTransform(1, 0, 0, 1, 0, 0);
+  cctx.fillStyle = "#000";
+  cctx.fillRect(0, 0, 112, 112);
+  cctx.setTransform(a, b, -b, a, tx, ty);
+  cctx.drawImage(src, 0, 0);
+  cctx.setTransform(1, 0, 0, 1, 0, 0);
+  return featureOf(cctx);
+}
+
+async function featureOf(context) {
+  // 整列済みの 112x112 の顔から特徴ベクトルを取り出す。
+  // SFace には RGB の順で、0〜255 の値をそのまま渡す。
+  const px = context.getImageData(0, 0, 112, 112).data;
+  const area = 112 * 112, input = new Float32Array(3 * area);
+  for (let i = 0; i < area; i++) {
+    input[i] = px[i * 4];
+    input[area + i] = px[i * 4 + 1];
+    input[2 * area + i] = px[i * 4 + 2];
+  }
+  const result = await recognizer.run({ data: new ort.Tensor("float32", input, [1, 3, 112, 112]) });
+  return Float32Array.from(result.fc1.data);
+}
+
+function cosine(p, q) {
+  let dot = 0, pp = 0, qq = 0;
+  for (let i = 0; i < p.length; i++) { dot += p[i] * q[i]; pp += p[i] * p[i]; qq += q[i] * q[i]; }
+  return dot / Math.sqrt(pp * qq);
+}
+
+function bestMatch(feature) {
+  // 登録した全員と比べ、似ている順に並べる。
+  return [...people].map(([name, known]) => [name, cosine(feature, known)]).sort((p, q) => q[1] - p[1]);
+}
+
+// ---------- 描画 ----------
+
+function turbo(x) {
+  // OpenCV の COLORMAP_TURBO と同じ配色（Google が公開している多項式近似）。
+  const r = 0.13572138 + x * (4.61539260 + x * (-42.66032258 + x * (132.13108234 + x * (-152.94239396 + x * 59.28637943))));
+  const g = 0.09140261 + x * (2.19418839 + x * (4.84296658 + x * (-14.18503333 + x * (4.27729857 + x * 2.82956604))));
+  const b = 0.10667330 + x * (12.64194608 + x * (-60.58204836 + x * (110.36276771 + x * (-89.90310912 + x * 27.34824973))));
+  return `rgb(${[r, g, b].map(v => Math.round(255 * clamp01(v))).join(",")})`;
+}
+
+function drawBarcode(feature, x, y, width, W, H) {
+  // 128 個の数値を色の帯にする。コンピュータから見た顔。画面からはみ出す部分は切る。
+  let lo = Infinity, hi = -Infinity;
+  for (const v of feature) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+  const top = y, bottom = y + 14;
+  if (top < 0 || bottom > H) return;
+  for (let px = 0; px < width; px++) {
+    if (x + px < 0 || x + px >= W) continue;
+    const v = feature[Math.floor(px * 128 / width)];
+    ctx.fillStyle = turbo((v - lo) / (hi - lo + 1e-9));
+    ctx.fillRect(x + px, top, 1, 14);
+  }
+}
+
+function text(str, x, y, color, size, bold = false) {
+  // OpenCV の putText と同じく、y は文字のベースライン。
+  ctx.font = `${bold ? "bold " : ""}${Math.round(size * 30)}px ${FONT}`;
+  ctx.fillStyle = color;
+  ctx.textBaseline = "alphabetic";
+  ctx.fillText(str, x, y);
+}
+
+function drawFace(face, label, score, color, feature, W, H) {
+  const [x, y, w, h] = [0, 1, 2, 3].map(i => Math.trunc(face[i]));
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2;
+  ctx.strokeRect(x, y, w, h);
+
+  // 5点の目印（右目・左目・鼻・口の右端・口の左端）。
+  ctx.fillStyle = DOT;
+  for (let i = 0; i < 5; i++) {
+    ctx.beginPath();
+    ctx.arc(face[4 + 2 * i], face[5 + 2 * i], 3, 0, 2 * Math.PI);
+    ctx.fill();
+  }
+
+  const str = score === null ? label : `${label}  ${score.toFixed(2)}`;
+  ctx.font = `bold 18px ${FONT}`;
+  ctx.fillStyle = color;
+  ctx.fillRect(x, y - 26, Math.max(w, ctx.measureText(str).width + 10), 26);
+  text(str, x + 4, y - 7, "#000", 0.6, true);
+  drawBarcode(feature, x, y + h + 4, w, W, H);
+}
+
+function signed(v) {
+  return (v >= 0 ? "+" : "") + v.toFixed(2);
+}
+
+function drawPanel(W, H, hasFace, scores, message = null) {
+  // 右側のパネル。左の列にモデルに入る顔、右の列に登録した人それぞれとの近さを出す。
+  ctx.save();
+  ctx.translate(W, 0);
+  ctx.fillStyle = BG;
+  ctx.fillRect(0, 0, PANEL_W, H);
+  const put = (str, y, color = INK, size = 0.55, x = 14) => text(str, x, y, color, size);
+  put("FACE ID STUDIO", 30, INK, 0.7);
+  put("R 登録  C 全消去  E 説明  Q 停止", 54, GREY, 0.45);
+
+  if (message !== null || !hasFace) {
+    put(message ?? "顔が見つかりません", 100, GREY);
+    ctx.restore();
+    return;
+  }
+
+  // 左の列: モデルに実際に入る 112x112 の顔を 2 倍で見せる。
+  put("モデルへの入力（整列済み 112x112）", 92, GREY, 0.45);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(aligned, 14, 102, 224, 224);
+  ctx.imageSmoothingEnabled = true;
+  drawExplained(356);
+
+  // 右の列: 似ている順に、入るだけ並べる。
+  const left = COL_W;
+  put(`コサイン類似度（登録 ${people.size} 人）`, 92, GREY, 0.45, left);
+  const barX = left + ICON + 8, barW = PANEL_W - barX - 14, limitX = barX + Math.trunc(barW * threshold());
+  const top = 102, rowH = 44;
+  const fit = Math.max(0, Math.floor((H - top - 4) / rowH));
+  // 全員は入らないときは、最後の1行を「ほかに何人いるか」に使う。
+  const shown = scores.length > fit ? Math.max(0, fit - 1) : scores.length;
+  let y = top;
+  for (const [name, score] of scores.slice(0, shown)) {
+    const color = score >= threshold() ? INK : UNKNOWN;
+    drawIcon(name, left, y);
+    text(`${name}  ${signed(score)}`, barX, y + 14, color, 0.5);
+    ctx.fillStyle = TRACK;
+    ctx.fillRect(barX, y + 20, barW + 1, 13);
+    ctx.fillStyle = color;
+    ctx.fillRect(barX, y + 20, Math.trunc(barW * Math.max(0, score)) + 1, 13);
+
+    // 縦線がしきい値。これを超えたら同じ人と判定する。
+    ctx.strokeStyle = "#fff";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(limitX + 0.5, y + 17);
+    ctx.lineTo(limitX + 0.5, y + 36);
+    ctx.stroke();
+    y += rowH;
+  }
+  if (shown < scores.length) put(`ほか ${scores.length - shown} 人（より似ていない）`, y + 20, GREY, 0.45, left);
+  if (!scores.length) put("R キーでこの顔を登録", 120, GREY, 0.5, left);
+  ctx.restore();
+}
+
+function drawIcon(name, x, y) {
+  // 登録したときの顔。古い保存データなど、画像がない人は枠だけ描く。
+  const img = icons.get(name)?.img;
+  if (img && img.complete && img.naturalWidth) ctx.drawImage(img, x, y, ICON, ICON);
+  else {
+    ctx.fillStyle = TRACK;
+    ctx.fillRect(x, y, ICON, ICON);
+  }
+}
+
+function resize(c, w, h) {
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+}
+
+function present() {
+  resize(view, out.width, out.height);
+  vctx.drawImage(out, 0, 0);
+}
+
+function layout(W, H) {
+  // 映像、パネル、帯を合わせた大きさにして、背景で塗る。
+  resize(out, Math.max(W + PANEL_W, MIN_W), H + BAND_H);
+  ctx.fillStyle = BG;
+  ctx.fillRect(0, 0, out.width, out.height);
+}
+
+function idle(message) {
+  // 映像がないときの画面。
+  const W = work.width, H = work.height;
+  layout(W, H);
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, W, H);
+  drawPanel(W, H, false, [], message);
+  drawBand(null, null, H);
+  present();
+}
+
+// ---------- モデルの見え方 ----------
+
+function unit(v) {
+  // 長さを 1 にそろえる。そろえた2つを掛けて足すと、そのまま cosine similarity になる。
+  let n = 0;
+  for (const x of v) n += x * x;
+  n = Math.sqrt(n);
+  return v.map(x => x / n);
+}
+
+function mix(color, t) {
+  // 背景色と color を t の割合で混ぜる。
+  const [r, g, b] = color.match(/\d+/g).map(Number), bg = [12, 19, 24];
+  return `rgb(${[r, g, b].map((c, i) => Math.round(bg[i] + (c - bg[i]) * t)).join(",")})`;
+}
+
+function drawGrid(values, colorOf, x, y) {
+  // 128 個の数値を 16 列 x 8 行のマス目にする。
+  for (let i = 0; i < 128; i++) {
+    ctx.fillStyle = colorOf(values[i]);
+    ctx.fillRect(x + (i % 16) * 14, y + Math.floor(i / 16) * 14, 13, 13);
+  }
+}
+
+function turboOf(values) {
+  let lo = Infinity, hi = -Infinity;
+  for (const v of values) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+  return v => turbo((v - lo) / (hi - lo + 1e-9));
+}
+
+function arrow(x1, x2, y) {
+  ctx.strokeStyle = GREY;
+  ctx.fillStyle = GREY;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(x1, y);
+  ctx.lineTo(x2 - 8, y);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(x2, y);
+  ctx.lineTo(x2 - 10, y - 6);
+  ctx.lineTo(x2 - 10, y + 6);
+  ctx.fill();
+}
+
+function drawBand(src, biggest, H) {
+  // 映像の下の帯: 一番大きい顔について、モデルの中で起きていることを左から順に並べる。
+  const y0 = H, top = y0 + 52, gy = top + 14, small = 0.42;
+  ctx.fillStyle = TRACK;
+  ctx.fillRect(0, y0, out.width, 1);
+  text("モデルがこの顔をどう見ているか", 14, y0 + 24, INK, 0.55);
+  if (!biggest) {
+    text("顔が見つかりません", 14, top + 20, GREY, 0.5);
+    return;
+  }
+  const face = biggest.face;
+  let X = 14;
+
+  // 1 find: 見つけた顔と5点
+  const side = Math.max(face[2], face[3]) * 1.5;
+  const sx = face[0] + face[2] / 2 - side / 2, sy = face[1] + face[3] / 2 - side / 2, k = 140 / side;
+  text("1 検出", X, top - 6, GREY, 0.45);
+  ctx.fillStyle = "#000";
+  ctx.fillRect(X, top, 140, 140);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(X, top, 140, 140);
+  ctx.clip();
+  ctx.drawImage(src, sx, sy, side, side, X, top, 140, 140);
+  ctx.fillStyle = DOT;
+  for (let i = 0; i < 5; i++) {
+    ctx.beginPath();
+    ctx.arc(X + (face[4 + 2 * i] - sx) * k, top + (face[5 + 2 * i] - sy) * k, 3, 0, 2 * Math.PI);
+    ctx.fill();
+  }
+  ctx.restore();
+  text("顔と5点", X, top + 158, GREY, small);
+  arrow(X + 148, X + 176, top + 70);
+  X += 184;
+
+  // 2 align: 5点を目標の位置（+）に合わせた顔
+  text("2 整列", X, top - 6, GREY, 0.45);
+  ctx.drawImage(aligned, X, top, 140, 140);
+  ctx.strokeStyle = "#fff";
+  ctx.lineWidth = 1;
+  for (const [tx, ty] of TEMPLATE) {
+    const px = X + tx * 140 / 112, py = top + ty * 140 / 112;
+    ctx.beginPath();
+    ctx.moveTo(px - 5, py); ctx.lineTo(px + 5, py);
+    ctx.moveTo(px, py - 5); ctx.lineTo(px, py + 5);
+    ctx.stroke();
+  }
+  text("目、鼻、口を", X, top + 158, GREY, small);
+  text("+ の位置へ移動", X, top + 174, GREY, small);
+  arrow(X + 148, X + 176, top + 70);
+  X += 184;
+
+  // 3 この顔の 128 個の数値（顔の下のバーコードと同じ値）
+  const feature = biggest.feature;
+  text("3 この顔: 128個の数値", X, top - 6, GREY, 0.45);
+  drawGrid(feature, turboOf(feature), X, gy);
+  text("SFace の出力（顔の枠の", X, gy + 128, GREY, small);
+  text("下の帯と同じ値）", X, gy + 144, GREY, small);
+  X += 224;
+
+  if (!biggest.scores.length) {
+    text("R キーでこの顔を登録すると、", X + 30, top + 60, GREY, 0.5);
+    text("ほかの顔と比べられます", X + 30, top + 84, GREY, 0.5);
+    return;
+  }
+
+  // 4 一番近い登録者の 128 個の数値
+  const [name, score] = biggest.scores[0], known = people.get(name);
+  text("vs", X + 12, top + 76, GREY, 0.55);
+  X += 44;
+  text(`4 ${name}（登録済み）`, X, top - 6, GREY, 0.45);
+  drawGrid(known, turboOf(known), X, gy);
+  const same = score >= threshold();
+  text(same ? "似た模様" : "違う模様", X, gy + 128, GREY, small);
+  text(same ? "= 同じ人" : "= 別の人", X, gy + 144, GREY, small);
+  X += 224;
+
+  // 5 長さを 1 にそろえて、マスごとに掛ける。全部足すと cosine similarity。
+  const p = unit(feature), q = unit(known), prod = p.map((v, i) => v * q[i]);
+  let most = 0, plus = 0, minus = 0;
+  for (const v of prod) { most = Math.max(most, Math.abs(v)); if (v > 0) plus += v; else minus += v; }
+  text("×", X + 14, top + 76, GREY, 0.6);
+  X += 44;
+  text("5 マスごとに掛け算", X, top - 6, GREY, 0.45);
+  drawGrid(prod, v => mix(v >= 0 ? INK : UNKNOWN, Math.sqrt(Math.abs(v) / most)), X, gy);
+  text("緑 = 一致", X, gy + 128, INK, small);
+  text("赤 = 不一致", X, gy + 144, UNKNOWN, small);
+  X += 224;
+
+  // 合計
+  text("=", X + 14, top + 76, GREY, 0.6);
+  X += 44;
+  text("合計 = コサイン類似度", X, top - 6, GREY, 0.45);
+  text(score.toFixed(2), X, top + 72, same ? INK : UNKNOWN, 1.4, true);
+  text(`緑 ${plus.toFixed(2)}`, X, top + 104, INK, small);
+  text(`赤 ${minus.toFixed(2)}`, X, top + 120, UNKNOWN, small);
+  text(same ? `≥ ${threshold()} → 同じ人` : `< ${threshold()} → 不明`, X, gy + 144, same ? INK : UNKNOWN, small);
+}
+
+function drawExplained(y) {
+  // パネル左列の下: E キーで調べた「隠すと類似度が下がる場所」。赤いほど、モデルが頼りにしている。
+  const put = (str, yy, color = GREY, size = 0.45) => text(str, 14, yy, color, size);
+  if (!explained) {
+    put("モデルが見ている場所", y);
+    put("E キーで調べる（約2秒）", y + 24, GREY, 0.42);
+    return;
+  }
+  put(`モデルが見ている場所（${explained.against} と比較）`, y);
+  const x0 = 14, y0 = y + 10, S = 224, c = S / GRID;
+  ctx.save();
+  ctx.filter = "grayscale(1)";
+  ctx.drawImage(explained.face, x0, y0, S, S);
+  ctx.filter = "none";
+  const most = Math.max(...explained.drops, 1e-6);
+  for (let r = 0; r < GRID; r++) {
+    for (let col = 0; col < GRID; col++) {
+      const t = Math.max(0, explained.drops[r * GRID + col]) / most;
+      ctx.fillStyle = `rgba(255,90,90,${(0.75 * t).toFixed(3)})`;
+      ctx.fillRect(x0 + col * c, y0 + r * c, c, c);
+    }
+  }
+  ctx.strokeStyle = BG;
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= GRID; i++) {
+    ctx.beginPath();
+    ctx.moveTo(x0 + i * c + 0.5, y0); ctx.lineTo(x0 + i * c + 0.5, y0 + S);
+    ctx.moveTo(x0, y0 + i * c + 0.5); ctx.lineTo(x0 + S, y0 + i * c + 0.5);
+    ctx.stroke();
+  }
+  ctx.restore();
+  put(`赤 = モデルが頼りにしている（最大 -${most.toFixed(2)}）`, y0 + S + 20, GREY, 0.42);
+}
+
+async function explain() {
+  // 今の顔の 7x7 のマスを1つずつ灰色で隠して SFace に通し、類似度がどれだけ下がるかを測る。
+  // 比べる相手は一番近い登録者。誰も登録していなければ、隠す前の自分。
+  if (!lastFeature) { log("説明する顔がありません。"); return; }
+  while (busy) await new Promise(r => setTimeout(r, 10));
+  busy = true;
+  const started = performance.now();
+  try {
+    const face = canvas(112, 112), fctx = face.getContext("2d", { willReadFrequently: true });
+    fctx.drawImage(snap, 0, 0);
+    const against = lastScores.length ? lastScores[0][0] : "自分自身";
+    const base = await featureOf(fctx);
+    const ref = lastScores.length ? people.get(against) : base;
+    const before = cosine(base, ref);
+    const test = canvas(112, 112), tctx = test.getContext("2d", { willReadFrequently: true });
+    const drops = new Float32Array(GRID * GRID);
+    for (let i = 0; i < GRID * GRID; i++) {
+      tctx.drawImage(face, 0, 0);
+      tctx.fillStyle = "rgb(128,128,128)";
+      tctx.fillRect((i % GRID) * CELL, Math.floor(i / GRID) * CELL, CELL, CELL);
+      drops[i] = before - cosine(await featureOf(tctx), ref);
+    }
+    explained = { face, drops, against };
+    log(`${against} と比べて説明しました（${((performance.now() - started) / 1000).toFixed(1)} 秒）`);
+  } finally {
+    busy = false;
+  }
+  await redrawPhoto();
+}
+
+async function annotate(src, W, H) {
+  // 顔を探し、1人ずつ特徴ベクトルを取り出して名前を付ける。一番大きい顔の特徴ベクトルを返す。
+  layout(W, H);
+  ctx.drawImage(src, 0, 0);
+  const faces = await detect(src, W, H);
+  let biggest = null;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, W, H);
+  ctx.clip();
+  for (const face of faces) {
+    const feature = await embed(src, face);
+    const scores = bestMatch(feature);
+    let label, score, color;
+    if (scores.length && scores[0][1] >= threshold()) [label, score, color] = [scores[0][0], scores[0][1], INK];
+    else [label, score, color] = ["不明", scores.length ? scores[0][1] : null, UNKNOWN];
+    drawFace(face, label, score, color, feature, W, H);
+    const area = face[2] * face[3];
+    if (!biggest || area > biggest.area) {
+      biggest = { area, feature, scores, face };
+      actx.drawImage(crop, 0, 0);
+    }
+  }
+  ctx.restore();
+
+  drawPanel(W, H, biggest !== null, biggest ? biggest.scores : []);
+  drawBand(src, biggest, H);
+  present();
+  if (biggest) sctx.drawImage(aligned, 0, 0);
+  lastScores = biggest ? biggest.scores : [];
+  return biggest ? biggest.feature : null;
+}
+
+// ---------- カメラと写真 ----------
+
+async function listCameras() {
+  const select = $("device"), current = select.value;
+  const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
+  select.replaceChildren(...cams.map((d, i) => new Option(d.label || `camera ${i}`, d.deviceId)));
+  if (cams.some(d => d.deviceId === current)) select.value = current;
+}
+
+function stopCamera() {
+  running = false;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+}
+
+async function startCamera() {
+  stopCamera();
+  photo = null;
+  const id = $("device").value;
+  const video_ = { width: { ideal: 640 }, height: { ideal: 480 } };
+  if (id) video_.deviceId = { exact: id };
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: video_, audio: false });
+  } catch (error) {
+    log(`カメラを読み込めません（${error.name}）。許可を確認するか、カメラを使っているほかのアプリやタブを閉じてください。`);
+    idle("カメラがありません");
+    return;
+  }
+  video.srcObject = stream;
+  await video.play();
+  await listCameras();
+  if (stream) $("device").value = stream.getVideoTracks()[0].getSettings().deviceId ?? $("device").value;
+  running = true;
+  requestAnimationFrame(loop);
+}
+
+async function loop() {
+  if (!running) return;
+  if (!busy && video.readyState >= 2 && video.videoWidth) {
+    busy = true;
+    // 1.3 倍に広げてから処理する。YuNet にはどのみち 640 以下に縮めて渡すので、検出の結果はほぼ変わらない。
+    const W = Math.round(video.videoWidth * CAMERA_SCALE), H = Math.round(video.videoHeight * CAMERA_SCALE);
+    resize(work, W, H);
+    // 鏡のように左右を反転してから処理する。
+    wctx.setTransform(-1, 0, 0, 1, W, 0);
+    wctx.drawImage(video, 0, 0, W, H);
+    wctx.setTransform(1, 0, 0, 1, 0, 0);
+    try {
+      lastFeature = await annotate(work, W, H);
+    } finally {
+      busy = false;
+    }
+  }
+  requestAnimationFrame(loop);
+}
+
+async function loadImage(source) {
+  // File でも URL でも、画像として読み込む。
+  if (source instanceof Blob) return createImageBitmap(source);
+  const response = await fetch(source);
+  if (!response.ok) throw new Error(`${source} を読み込めません`);
+  return createImageBitmap(await response.blob());
+}
+
+async function showPhoto(image) {
+  // 写真モード: カメラを止め、1枚に印を付けて表示する。
+  stopCamera();
+  photo = image;
+  await redrawPhoto();
+}
+
+async function redrawPhoto() {
+  if (!photo) return;
+  while (busy) await new Promise(r => setTimeout(r, 10));
+  busy = true;
+  try {
+    resize(work, photo.width, photo.height);
+    wctx.drawImage(photo, 0, 0);
+    lastFeature = await annotate(work, photo.width, photo.height);
+  } finally {
+    busy = false;
+  }
+}
+
+// ---------- 登録と保存 ----------
+
+function makeIcon(url) {
+  // 画像の読み込みは少し遅れて終わるので、写真モードなら終わった時点で描き直す。
+  const img = new Image();
+  img.onload = () => redrawPhoto();
+  img.src = url;
+  return { url, img };
+}
+
+function iconFrom(face) {
+  // 整列した 112x112 の顔を 56x56 の JPEG にする（1人あたり 2KB ほど）。
+  const c = canvas(ICON_SRC, ICON_SRC);
+  c.getContext("2d").drawImage(face, 0, 0, ICON_SRC, ICON_SRC);
+  return makeIcon(c.toDataURL("image/jpeg", 0.85));
+}
+
+function setPerson(name, feature, face) {
+  people.set(name, feature);
+  icons.set(name, iconFrom(face));
+}
+
+function renderPeople() {
+  // 画面下の登録者一覧。delete でその人だけを消す。
+  const items = [...people.keys()].map(name => {
+    const item = Object.assign(document.createElement("span"), { className: "person" });
+    const url = icons.get(name)?.url;
+    item.append(url ? Object.assign(new Image(), { src: url, alt: "" })
+                    : Object.assign(document.createElement("span"), { className: "blank" }));
+    item.append(name);
+    const button = Object.assign(document.createElement("button"), { textContent: "削除", title: `${name} を削除` });
+    button.onclick = () => removePerson(name);
+    item.append(button);
+    return item;
+  });
+  $("people").replaceChildren(items.length ? "登録者:" : "登録者なし", ...items);
+}
+
+function removePerson(name) {
+  people.delete(name);
+  icons.delete(name);
+  log(`${name} を削除しました（${people.size} 人）`);
+  peopleChanged();
+  redrawPhoto();
+}
+
+function peopleChanged() {
+  renderPeople();
+  saveLocal();
+}
+
+function saveLocal() {
+  // 保存するのは、名前と 128 個の数値（特徴ベクトル）と、アイコン用の小さな顔画像。
+  if (!$("remember").checked) return;
+  localStorage.setItem(STORE_KEY, JSON.stringify(toJSON()));
+  log(`${people.size} 人をこのブラウザに保存しました`);
+}
+
+function toJSON() {
+  return {
+    names: [...people.keys()],
+    features: [...people.values()].map(f => Array.from(f)),
+    icons: [...people.keys()].map(name => icons.get(name)?.url ?? null),
+  };
+}
+
+function fromJSON(data) {
+  if (!Array.isArray(data.names) || !Array.isArray(data.features) || data.names.length !== data.features.length)
+    throw new Error("登録者のファイルではありません");
+  // icons は後から足した項目なので、ない古いファイルもそのまま読める。
+  const urls = Array.isArray(data.icons) ? data.icons : [];
+  icons = new Map(data.names.flatMap((name, i) =>
+    typeof urls[i] === "string" && urls[i].startsWith("data:image/") ? [[String(name), makeIcon(urls[i])]] : []));
+  return new Map(data.names.map((name, i) => [String(name), Float32Array.from(data.features[i])]));
+}
+
+async function register(feature, face, defaultName) {
+  if (!feature) { log("登録する顔がありません。"); return; }
+  const answer = prompt("この顔の名前", defaultName ?? `人物 ${people.size + 1}`);
+  if (answer === null) return;
+  const name = answer.trim() || `人物 ${people.size + 1}`;
+  setPerson(name, feature, face);
+  log(`${name} を登録しました（${people.size} 人）`);
+  peopleChanged();
+  await redrawPhoto();
+}
+
+async function enrollFrom(source, name = null) {
+  // 写真1枚から人を登録する（face_demo.py の --enroll NAME=PATH と同じ）。
+  const image = await loadImage(source);
+  const c = canvas(image.width, image.height);
+  c.getContext("2d").drawImage(image, 0, 0);
+  // カメラのループと作業用キャンバスを取り合わないよう、推論が空くのを待ってから使う。
+  while (busy) await new Promise(r => setTimeout(r, 10));
+  busy = true;
+  const face = canvas(112, 112);
+  let feature = null;
+  try {
+    const faces = await detect(c, image.width, image.height);
+    if (faces.length) {
+      feature = await embed(c, faces.reduce((p, q) => (q[2] * q[3] > p[2] * p[3] ? q : p)));
+      face.getContext("2d").drawImage(crop, 0, 0);
+    }
+  } finally {
+    busy = false;
+  }
+  if (!feature) { log(`${source.name ?? source} に顔が見つかりません`); return; }
+  if (name === null) {
+    await register(feature, face, (source.name ?? "人物").replace(/\.[^.]+$/, ""));
+  } else {
+    setPerson(name, feature, face);
+    log(`${source.name ?? source} から ${name} を登録しました`);
+    peopleChanged();
+  }
+}
+
+function download(blob, filename) {
+  const link = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: filename });
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+// ---------- 操作 ----------
+
+document.addEventListener("keydown", event => {
+  if (event.target.matches("input, select") || event.ctrlKey || event.metaKey || event.altKey) return;
+  const key = event.key.toLowerCase();
+  if (key === "r") register(lastFeature, snap);
+  if (key === "e") explain();
+  if (key === "c") {
+    people.clear();
+    icons.clear();
+    log("全員を消しました");
+    peopleChanged();
+    redrawPhoto();
+  }
+  if (key === "q" || key === "escape") {
+    stopCamera();
+    photo = null;
+    lastFeature = null;
+    log("停止しました");
+    idle("停止中（カメラ開始で再開）");
+  }
+});
+
+$("start").onclick = () => startCamera();
+$("explain").onclick = () => explain();
+$("device").onchange = () => startCamera();
+$("photo").onclick = () => $("photoFile").click();
+$("enroll").onclick = () => $("enrollFile").click();
+$("import").onclick = () => $("importFile").click();
+$("photoFile").onchange = async e => { if (e.target.files[0]) await showPhoto(await loadImage(e.target.files[0])); e.target.value = ""; };
+$("enrollFile").onchange = async e => { if (e.target.files[0]) await enrollFrom(e.target.files[0]); e.target.value = ""; };
+$("importFile").onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  try {
+    people = fromJSON(JSON.parse(await file.text()));
+    log(`${file.name} から ${people.size} 人を読み込みました: ${[...people.keys()].join(", ") || "-"}`);
+    peopleChanged();
+    await redrawPhoto();
+  } catch (error) {
+    log(`${file.name} を読み込めません: ${error.message}`);
+  }
+};
+$("export").onclick = () => {
+  download(new Blob([JSON.stringify(toJSON())], { type: "application/json" }), "people.json");
+  log(`${people.size} 人を people.json に書き出しました`);
+};
+$("save").onclick = () => view.toBlob(blob => { download(blob, "face-id-studio.png"); log("face-id-studio.png を保存しました"); });
+$("threshold").oninput = () => redrawPhoto();
+$("remember").onchange = () => {
+  // オフにしたら、ブラウザに残した登録者も消す。
+  if ($("remember").checked) saveLocal();
+  else { localStorage.removeItem(STORE_KEY); log("このブラウザに保存した登録者を消しました"); }
+};
+
+// ---------- 起動 ----------
+
+async function fetchModel(url, label) {
+  // モデルを読みながら、何MB読んだかをパネルに出す（止まって見えないように）。
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+  const total = Number(response.headers.get("content-length")) || 0;
+  const reader = response.body.getReader(), chunks = [];
+  let loaded = 0, shown = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    loaded += value.length;
+    if (loaded - shown > 2e6 || loaded === total) {
+      shown = loaded;
+      idle(`${label} を読み込み中 ${(loaded / 1e6).toFixed(0)}/${(total / 1e6).toFixed(0)} MB`);
+    }
+  }
+  const bytes = new Uint8Array(loaded);
+  let at = 0;
+  for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.length; }
+  return bytes;
+}
+
+async function main() {
+  // フォントを読み終えてから描く。先に描くと、別のフォントで描かれてしまう。
+  await Promise.all([document.fonts.load(`16px ${FONT}`), document.fonts.load(`bold 16px ${FONT}`)]).catch(() => {});
+
+  // index.html をダブルクリックで開くと、ブラウザがモデルのファイルを読ませてくれない。
+  if (location.protocol === "file:") {
+    idle("実行: uv run serve.py");
+    log("ファイルとして開くと、このページはモデルを読み込めません。\n" +
+        "このフォルダで `uv run serve.py` を実行すると、ブラウザで開き直します。");
+    return;
+  }
+  if (typeof ort === "undefined") {
+    idle("onnxruntime が見つかりません");
+    log("vendor/onnxruntime-web/ort.wasm.min.js を読み込めません。");
+    return;
+  }
+  idle("モデルを読み込み中…");
+  const params = new URLSearchParams(location.search);
+  if (params.has("threshold")) $("threshold").value = params.get("threshold");
+
+  // 前回「remember」をオンにしていれば、ブラウザに残した登録者を読み込む。
+  const stored = localStorage.getItem(STORE_KEY);
+  if (stored) {
+    try {
+      people = fromJSON(JSON.parse(stored));
+      $("remember").checked = true;
+      log(`このブラウザから ${people.size} 人を読み込みました: ${[...people.keys()].join(", ") || "-"}`);
+    } catch { localStorage.removeItem(STORE_KEY); }
+  }
+  renderPeople();
+
+  try {
+    ort.env.wasm.wasmPaths = ORT_WASM;
+    // SFace の ONNX は読み込み時に最適化の警告を大量に出すが、結果には影響しないので隠す。
+    ort.env.logLevel = "error";
+    const options = { executionProviders: ["wasm"], logSeverityLevel: 3 };
+    detector = await ort.InferenceSession.create(await fetchModel(DETECTOR, "YuNet"), options);
+    recognizer = await ort.InferenceSession.create(await fetchModel(RECOGNIZER, "SFace"), options);
+  } catch (error) {
+    log(`モデルを読み込めません: ${error.message}\nこのフォルダで \`uv run serve.py\` を実行してください。`);
+    idle("モデルを読み込めません");
+    return;
+  }
+  log("モデルを読み込みました");
+
+  // URL でも face_demo.py のオプションと同じ指定ができる。
+  // 例: index.html?enroll=Alice=alice.jpg&image=group.jpg&threshold=0.4
+  for (const spec of params.getAll("enroll")) {
+    const at = spec.indexOf("=");
+    if (at > 0) await enrollFrom(spec.slice(at + 1), spec.slice(0, at));
+  }
+  if (params.has("image")) await showPhoto(await loadImage(params.get("image")));
+  else await startCamera();
+}
+
+main();
+</script>
+</body>
+</html>
