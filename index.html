@@ -5,6 +5,27 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Face ID Studio</title>
 <link rel="icon" type="image/png" href="favicon.png">
+<script>
+// GitHub Pages ではサーバー側でヘッダーを付けられないので、coi-sw.js（Service Worker）で付け直す。
+// ヘッダーが効くのは読み込み直したページからなので、初回だけ1回読み直す。
+// serve.py で配信しているときは最初からヘッダーが付いているので、何もしない。
+window.coiReady = (async () => {
+  const KEY = "face-id-studio.coi-reloaded";
+  if (window.crossOriginIsolated) { sessionStorage.removeItem(KEY); return; }
+  if (!window.isSecureContext || !("serviceWorker" in navigator) || sessionStorage.getItem(KEY)) return;
+  try {
+    // 使えない環境では ready がいつまでも終わらないことがあるので、5秒で諦める。
+    const started = navigator.serviceWorker.register("coi-sw.js").then(() => navigator.serviceWorker.ready);
+    const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 5000));
+    await Promise.race([started, timeout]);
+    sessionStorage.setItem(KEY, "1");
+    location.reload();
+    await new Promise(() => {});   // 読み直すまで先へ進まない
+  } catch (error) {
+    console.warn("Service Worker を使えないので、1スレッドで動かします", error);
+  }
+})();
+</script>
 <style>
   /* UDEV Gothic: JetBrains Mono と BIZ UDゴシックを合成した等幅フォント（SIL OFL 1.1, fonts/LICENSE） */
   @font-face { font-family: "UDEV Gothic"; src: url("fonts/UDEVGothic-Regular.woff2") format("woff2"); font-weight: 400; }
@@ -58,6 +79,8 @@ const DETECTOR = "models/face_detection_yunet_2023mar.onnx";
 const RECOGNIZER = "models/face_recognition_sface_2021dec.onnx";
 // 相対パスのままだと読み込みに失敗するので、このページを基準にした完全な URL にする。
 const ORT_WASM = new URL("vendor/onnxruntime-web/", location.href).href;
+// 手元の serve.py で動かしているか（エラーのときの案内を変える）。
+const LOCAL = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
 
 // SFace の論文・OpenCV公式サンプルが使うコサイン類似度のしきい値。
 const THRESHOLD = 0.363;
@@ -904,7 +927,9 @@ async function fetchModel(url, label) {
     loaded += value.length;
     if (loaded - shown > 2e6 || loaded === total) {
       shown = loaded;
-      idle(`${label} を読み込み中 ${(loaded / 1e6).toFixed(0)}/${(total / 1e6).toFixed(0)} MB`);
+      // 圧縮して配信されると全体の大きさが分からないので、そのときは読んだ量だけ出す。
+      const size = total ? `${(loaded / 1e6).toFixed(0)}/${(total / 1e6).toFixed(0)} MB` : `${(loaded / 1e6).toFixed(0)} MB`;
+      idle(`${label} を読み込み中 ${size}`);
     }
   }
   const bytes = new Uint8Array(loaded);
@@ -924,6 +949,7 @@ async function main() {
         "このフォルダで `uv run serve.py` を実行すると、ブラウザで開き直します。");
     return;
   }
+  await window.coiReady;
   if (typeof ort === "undefined") {
     idle("onnxruntime が見つかりません");
     log("vendor/onnxruntime-web/ort.wasm.min.js を読み込めません。");
@@ -952,11 +978,12 @@ async function main() {
     detector = await ort.InferenceSession.create(await fetchModel(DETECTOR, "YuNet"), options);
     recognizer = await ort.InferenceSession.create(await fetchModel(RECOGNIZER, "SFace"), options);
   } catch (error) {
-    log(`モデルを読み込めません: ${error.message}\nこのフォルダで \`uv run serve.py\` を実行してください。`);
+    log(`モデルを読み込めません: ${error.message}` +
+        (LOCAL ? "\nこのフォルダで `uv run serve.py` を実行してください。" : "\nページを読み込み直してください。"));
     idle("モデルを読み込めません");
     return;
   }
-  log("モデルを読み込みました");
+  log(`モデルを読み込みました（${crossOriginIsolated ? "複数スレッド" : "1スレッド"}）`);
 
   // URL でも face_demo.py のオプションと同じ指定ができる。
   // 例: index.html?enroll=Alice=alice.jpg&image=group.jpg&threshold=0.4
